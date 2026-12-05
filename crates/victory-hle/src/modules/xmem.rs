@@ -1138,7 +1138,9 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
         let mut ok = found;
         let mut at = 0;
         while at < planned.len() {
+            let stage = victory_gpu::timeline::span("page mappings: the physical pages' lock");
             let mut physical = physical();
+            stage.end();
             let mut ops: Vec<Op> = Vec::new();
             let mut touched = std::collections::HashSet::new();
             for (to, slice) in &planned[at..] {
@@ -1148,8 +1150,11 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
                 ops.push(Op::new(*to, slice.clone()));
                 at += 1;
             }
+            let mut stage = victory_gpu::timeline::span("page mappings: the remapping guard");
             let _changing = victory_gpu::title_memory_remapping();
+            stage.next("page mappings: bind::apply");
             ok &= bind::apply(&mut physical, ops);
+            stage.end();
         }
         ok
     })

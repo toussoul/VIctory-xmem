@@ -4347,6 +4347,21 @@ impl Host {
     }
 
     pub(crate) fn queue_drained<T>(&self, f: impl FnOnce() -> T) -> T {
+        // Experiment (`VICTORY_PAGE_MAP_NO_DRAIN=1`, off by default): the
+        // mapping goes on without waiting for vkd3d's submission thread to
+        // hand everything before it to Vulkan, which took up to 40 ms a
+        // mapping in timelines. Whether that order is needed is what it tests.
+        static NO_DRAIN: OnceLock<bool> = OnceLock::new();
+        if *NO_DRAIN.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_PAGE_MAP_NO_DRAIN");
+            if on {
+                tracing::warn!("page mappings do not wait for vkd3d's queue (VICTORY_PAGE_MAP_NO_DRAIN, experimental)");
+            }
+            on
+        }) {
+            let _remapping = crate::timeline::span("page mappings: the remapping");
+            return f();
+        }
         use windows::core::{GUID, HRESULT, Interface};
         const INTEROP: GUID = GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
         type Lock =
@@ -4366,12 +4381,14 @@ impl Host {
             )
         };
         let queue = self.queue.as_raw();
+        let mut stage = crate::timeline::span("page mappings: vkd3d's queue lock");
         unsafe {
             if lock(interop, queue).is_ok() {
                 let _ = unlock(interop, queue);
             }
             release(interop);
         }
+        stage.next("page mappings: the remapping");
         f()
     }
 
