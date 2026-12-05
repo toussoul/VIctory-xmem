@@ -1438,7 +1438,7 @@ mod tests {
 
     #[test]
     fn a_handler_reads_the_id_in_its_cold_block() {
-        let mut code = vec![0u8; 0x60];
+        let mut code = [0u8; 0x60];
         code[..4].copy_from_slice(&[0x83, 0x79, 0x10, 0x00]);
         code[4..6].copy_from_slice(&[0x0f, 0x88]);
         // js rel32 from after the six-byte instruction to 0x40.
@@ -1457,7 +1457,7 @@ mod tests {
             (vec![0x78, (0x40i8 - 6) as u8], [0x48u8, 0xb8]),
             (vec![0x0f, 0x88, 0x36, 0x00, 0x00, 0x00], [0x49, 0xba]),
         ] {
-            let mut code = vec![0u8; 0x60];
+            let mut code = [0u8; 0x60];
             code[..4].copy_from_slice(&[0x83, 0x79, 0x10, 0x00]);
             code[4..4 + jump.len()].copy_from_slice(&jump);
             code[0x40..0x42].copy_from_slice(&opcode);
@@ -1471,7 +1471,7 @@ mod tests {
 
     #[test]
     fn a_cold_block_outside_the_image_is_refused() {
-        let mut code = vec![0u8; 0x60];
+        let mut code = [0u8; 0x60];
         code[..4].copy_from_slice(&[0x83, 0x79, 0x10, 0x00]);
         code[4..6].copy_from_slice(&[0x0f, 0x88]);
         // js rel32 to 0x1000, well outside this 0x60-byte image.
@@ -1483,7 +1483,7 @@ mod tests {
 
     #[test]
     fn a_handler_without_the_usual_head_is_refused() {
-        let code = vec![0u8; 0x60];
+        let code = [0u8; 0x60];
         let base = code.as_ptr() as usize;
         // SAFETY: the test's own buffer is mapped and long enough.
         assert_eq!(unsafe { handler_id(base, code.len(), base) }, None);
@@ -1522,7 +1522,10 @@ mod tests {
     fn a_fault_in_a_guarded_call_is_caught() {
         unsafe extern "system" fn fault(_: usize, _: usize) -> u64 {
             // SAFETY: deliberately unmapped; the guard is what is tested.
-            unsafe { std::ptr::read_volatile(1 as *const u64) }
+            #[allow(clippy::manual_dangling_ptr)] // address 1: never mapped, on purpose
+            unsafe {
+                std::ptr::read_volatile(1 as *const u64)
+            }
         }
         // SAFETY: deliberately faults; the guard catches it.
         let caught = unsafe { guarded(fault as *const () as usize, 0, 0) };
