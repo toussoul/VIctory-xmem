@@ -341,8 +341,10 @@ struct Carries {
     order: VecDeque<FrameKey>,
 }
 
-/// About 6 KB each.
-const CARRIES_KEPT: usize = 4096;
+/// About 1 KB each (2 for stereo): some 70 MB. Contexts take ~4,000 frames
+/// a second in a busy scene, and a voice's next context may start a few
+/// frames back from where its last stopped: some 15 s of them.
+const CARRIES_KEPT: usize = 65_536;
 
 static CARRIES: Mutex<Carries> = Mutex::new(Carries {
     by_frame: HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
@@ -585,9 +587,17 @@ impl Xma {
 
     /// Fills every enabled context's output as far as it has room.
     fn pump(&self) {
+        self.pump_share(0, 1);
+    }
+
+    /// Fills the contexts whose index is `share` modulo `shares`: each
+    /// decoding thread takes its own, so one busy voice does not hold up
+    /// the others' first samples.
+    fn pump_share(&self, share: usize, shares: usize) {
         let start = Instant::now();
         let mut active = 0;
-        for index in 0..self.voices.len() as u32 {
+        for index in (share..self.voices.len()).step_by(shares.max(1)) {
+            let index = index as u32;
             if let (Some(context), Some(voice)) = (
                 self.context(index),
                 &mut *lock(&self.voices[index as usize]),
@@ -693,8 +703,8 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         // stream had before it, if one decoded it; any later frame leaves
         // the state before it for the contexts that start there.
         let key = frame_key(address & !0x7ff, &frame);
-        let mut carries = lock(&CARRIES);
         if fresh {
+            let carries = lock(&CARRIES);
             let counter = if let Some(carry) = carries.by_frame.get(&key) {
                 decoder.restore(carry);
                 voice.trace.carried = true;
@@ -706,7 +716,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             };
             CONTEXT_STARTS[counter].fetch_add(1, Ordering::Relaxed);
         } else {
-            carries.keep(key, decoder.carry());
+            lock(&CARRIES).keep(key, decoder.carry());
         }
     }
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
@@ -785,21 +795,41 @@ fn dump_input(index: u32, context: Context) {
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("victory XMA decoder".into())
-                .spawn(|| {
-                    loop {
-                        xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+    static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
+    for decoder in DECODERS.get_or_init(|| {
+        let shares = decoder_threads();
+        (0..shares)
+            .filter_map(|share| {
+                std::thread::Builder::new()
+                    .name(format!("victory XMA decoder {share}"))
+                    .spawn(move || {
+                        loop {
+                            xma().pump_share(share, shares);
+                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        }
+                    })
+                    .ok()
+                    .map(|h| h.thread().clone())
+            })
+            .collect()
+    }) {
+        decoder.unpark();
+    }
+}
+
+/// Decoding threads: `VICTORY_XMA_THREADS` (1 to 16), 4 by default. With
+/// one, a pass over every busy context took up to 28 ms in a crowded
+/// scene, and a context just enabled waited that long for its first
+/// samples: heard as crackling when radio, engine and speech play at once.
+fn decoder_threads() -> usize {
+    let threads = std::env::var("VICTORY_XMA_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| (1..=16).contains(n))
+        .unwrap_or(4);
+    tracing::info!(threads, "XMA decoding threads (VICTORY_XMA_THREADS)");
+    threads
 }
 
 /// Runs an XMA command; false for one this does not know.

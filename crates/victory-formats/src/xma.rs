@@ -706,7 +706,9 @@ impl Channel {
 #[derive(Clone)]
 pub struct Carry {
     prev_block_len: [usize; 2],
-    out: [[f32; FRAME_SAMPLES + FRAME_SAMPLES / 2]; 2],
+    /// Each channel's overlap: the first half frame of its output, all a
+    /// frame's decoding reads of it (the rest is written before it is read).
+    overlap: Box<[f32]>,
 }
 
 /// Decodes the frames of one mono or stereo stream.
@@ -801,18 +803,27 @@ impl Decoder {
 
     /// What the next frame's decoding takes from the frames before it.
     pub fn carry(&self) -> Carry {
+        const HALF: usize = FRAME_SAMPLES / 2;
+        let mut overlap = vec![0.0; HALF * self.channels].into_boxed_slice();
+        for (c, half) in overlap.chunks_exact_mut(HALF).enumerate() {
+            half.copy_from_slice(&self.ch[c].out[..HALF]);
+        }
         Carry {
             prev_block_len: [self.ch[0].prev_block_len, self.ch[1].prev_block_len],
-            out: [self.ch[0].out, self.ch[1].out],
+            overlap,
         }
     }
 
     /// Goes on from where a decoder of the same stream stood when it gave
     /// `carry`: the next frame decodes as it would have there.
     pub fn restore(&mut self, carry: &Carry) {
+        const HALF: usize = FRAME_SAMPLES / 2;
         for (c, ch) in self.ch.iter_mut().enumerate() {
             ch.prev_block_len = carry.prev_block_len[c];
-            ch.out = carry.out[c];
+            ch.out = [0.0; FRAME_SAMPLES + HALF];
+            if let Some(half) = carry.overlap.chunks_exact(HALF).nth(c) {
+                ch.out[..HALF].copy_from_slice(half);
+            }
         }
     }
 
