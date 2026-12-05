@@ -145,6 +145,12 @@ struct State<W> {
     /// what is behind a wait may have been written only before the wait was
     /// met, not before it was put in the line.
     floors: Vec<(usize, u64)>,
+    /// Threads waiting on [`Lane::moved`] now, and whether the line's thread
+    /// waits on [`Lane::work`]. Both change under the lock, with the state
+    /// the waits look at: a thread that changes that state and then sees no
+    /// one waiting has no one to wake (each wake is a system call under Wine).
+    watchers: usize,
+    sleeping: bool,
 }
 
 impl<W> State<W> {
@@ -181,6 +187,8 @@ impl<W: Work> Lane<W> {
                 presents: 0,
                 runs: 0,
                 floors: Vec::new(),
+                watchers: 0,
+                sleeping: false,
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -189,6 +197,47 @@ impl<W: Work> Lane<W> {
 
     fn lock(&self) -> MutexGuard<'_, State<W>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wakes the line's thread if it waits for work; `state` was just
+    /// changed under the lock it is.
+    fn wake_line(&self, state: MutexGuard<'_, State<W>>) {
+        let sleeping = state.sleeping;
+        drop(state);
+        if sleeping {
+            self.work.notify_one();
+            WAKES[WAKE_DONE].fetch_add(1, Relaxed);
+        } else {
+            WAKES[WAKE_SKIPPED].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Wakes whoever waits for the line to move; `state` was just changed
+    /// under the lock it is.
+    fn tell_moved(&self, state: MutexGuard<'_, State<W>>) {
+        let watched = state.watchers != 0;
+        drop(state);
+        if watched {
+            self.moved.notify_all();
+            WAKES[WAKE_DONE].fetch_add(1, Relaxed);
+        } else {
+            WAKES[WAKE_SKIPPED].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Waits on [`Lane::moved`] until `until` holds, counted in
+    /// [`State::watchers`] meanwhile.
+    fn watch<'a>(
+        &self,
+        mut state: MutexGuard<'a, State<W>>,
+        until: impl Fn(&State<W>) -> bool,
+    ) -> MutexGuard<'a, State<W>> {
+        state.watchers += 1;
+        while !until(&state) {
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.watchers -= 1;
+        state
     }
 
     fn put(state: &mut State<W>, queue: usize, what: W, mark: u64) {
@@ -217,8 +266,7 @@ impl<W: Work> Lane<W> {
             Self::put(&mut state, queue, what, mark);
         }
         state.asked += 1;
-        drop(state);
-        self.work.notify_one();
+        self.wake_line(state);
     }
 
     /// Adds `what` if `queue` has anything in the line or being done (or
@@ -232,8 +280,7 @@ impl<W: Work> Lane<W> {
             now();
         }
         state.asked += 1;
-        drop(state);
-        self.work.notify_one();
+        self.wake_line(state);
     }
 
     /// Has the line looked at: something an entry stands at may have moved.
@@ -243,8 +290,7 @@ impl<W: Work> Lane<W> {
             return;
         }
         state.asked += 1;
-        drop(state);
-        self.work.notify_one();
+        self.wake_line(state);
     }
 
     /// Waits until everything in the line that is free to run has been done
@@ -264,27 +310,23 @@ impl<W: Work> Lane<W> {
         }
         state.asked += 1;
         let ticket = state.asked;
-        self.work.notify_one();
-        while state.served < ticket {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        if state.sleeping {
+            self.work.notify_one();
         }
+        drop(self.watch(state, |s| s.served >= ticket));
     }
 
     /// Waits until at most `most` presents are in the line.
     pub(super) fn wait_presents(&self, most: usize) {
-        let mut state = self.lock();
-        while state.presents > most {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        let state = self.lock();
+        drop(self.watch(state, |s| s.presents <= most));
     }
 
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
     pub(super) fn wait_runs(&self, most: usize) {
-        let mut state = self.lock();
-        while state.runs > most && state.served < state.asked {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        let state = self.lock();
+        drop(self.watch(state, |s| !(s.runs > most && s.served < s.asked)));
     }
 
     /// Looks at the line for as long as the process runs.
@@ -294,8 +336,10 @@ impl<W: Work> Lane<W> {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    state.sleeping = true;
                     if state.items.is_empty() && !idling {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        state.sleeping = false;
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
@@ -304,18 +348,20 @@ impl<W: Work> Lane<W> {
                             .wait_timeout(state, Duration::from_millis(1))
                             .unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        state.sleeping = false;
                         if out.timed_out() {
+                            WAKES[TIMED_OUT].fetch_add(1, Relaxed);
                             break;
                         }
                     }
                 }
                 (state.asked, state.next)
             };
+            WAKES[LOOKS].fetch_add(1, Relaxed);
             self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
-            drop(state);
-            self.moved.notify_all();
+            self.tell_moved(state);
             idling = W::idle();
         }
     }
@@ -427,8 +473,7 @@ impl<W: Work> Lane<W> {
                 .position(|e| e.number > entry.number)
                 .unwrap_or(state.items.len());
             Self::unfold(&mut state, at, entry);
-            drop(state);
-            self.moved.notify_all();
+            self.tell_moved(state);
             return true;
         }
         // What follows it in its queue, if that can go with it. (Nobody else
@@ -497,8 +542,8 @@ impl<W: Work> Lane<W> {
             state.running = None;
             state.presents -= usize::from(shows);
             state.runs -= runs;
+            self.tell_moved(state);
         }
-        self.moved.notify_all();
         if runs > 0 {
             W::submitted(units);
         }
@@ -830,6 +875,15 @@ const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
 
+/// Of the line's wake-ups ([`Lane::wake_line`], [`Lane::tell_moved`]): done
+/// and left out for nobody waiting; the line's looks, and those after a
+/// millisecond of nothing (it polls what the CPU may write unannounced).
+static WAKES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const WAKE_DONE: usize = 0;
+const WAKE_SKIPPED: usize = 1;
+const LOOKS: usize = 2;
+const TIMED_OUT: usize = 3;
+
 /// How many submissions may be in the line when a submit call returns.
 const RUNS_MOST: usize = 64;
 
@@ -1042,6 +1096,10 @@ pub(super) fn line(frames: f64) {
         drains = crate::two(s[DRAINS] / frames),
         unmet_waits = crate::two(s[FORCED] / frames),
         joined = crate::two(s[JOINED] / frames),
+        wakes = crate::two(WAKES[WAKE_DONE].swap(0, Relaxed) as f64 / frames),
+        wakes_skipped = crate::two(WAKES[WAKE_SKIPPED].swap(0, Relaxed) as f64 / frames),
+        looks = crate::two(WAKES[LOOKS].swap(0, Relaxed) as f64 / frames),
+        looks_timed_out = crate::two(WAKES[TIMED_OUT].swap(0, Relaxed) as f64 / frames),
         "sender"
     );
 }
