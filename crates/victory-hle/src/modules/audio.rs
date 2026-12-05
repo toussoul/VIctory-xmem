@@ -585,7 +585,9 @@ impl Xma {
         wake_decoder();
     }
 
-    /// Fills every enabled context's output as far as it has room.
+    /// Fills every enabled context's output as far as it has room, at once
+    /// (the tests; the game's decoding threads each take a share).
+    #[cfg(test)]
     fn pump(&self) {
         self.pump_share(0, 1);
     }
