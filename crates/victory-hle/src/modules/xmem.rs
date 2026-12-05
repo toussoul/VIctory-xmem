@@ -989,7 +989,7 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
     let _changing = victory_gpu::title_memory_remapping();
-    if base % PAGE != 0 || n == 0 {
+    if !base.is_multiple_of(PAGE) || n == 0 {
         tracing::warn!(
             address = format_args!("{base:#x}"),
             n,

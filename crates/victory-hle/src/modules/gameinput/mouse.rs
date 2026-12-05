@@ -589,11 +589,11 @@ pub(in crate::modules) fn window_message(
         wm::WM_SIZE if wp == wm::SIZE_MINIMIZED as usize => release(hwnd),
         wm::WM_MOVE | wm::WM_SIZE => {
             let mut state = lock(&CAPTURE);
-            if state.window == hwnd as usize {
-                if let Some((clip, center)) = clip_to_client(hwnd) {
-                    state.clip = Some(clip);
-                    state.center = Some(recenter(center));
-                }
+            if state.window == hwnd as usize
+                && let Some((clip, center)) = clip_to_client(hwnd)
+            {
+                state.clip = Some(clip);
+                state.center = Some(recenter(center));
             }
         }
         wm::WM_KEYDOWN if wp == 0x1B && lp & (1 << 30) == 0 && !native_input() => {

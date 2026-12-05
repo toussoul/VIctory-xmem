@@ -96,7 +96,7 @@ fn response_of(desc: &StreamDesc) -> &[f32] {
     if ir.is_null()
         || ir_floats == 0
         || ir_floats > MAX_IR_FLOATS
-        || ir_floats as usize % BLOCK_FLOATS != 0
+        || !(ir_floats as usize).is_multiple_of(BLOCK_FLOATS)
     {
         &[]
     } else {
