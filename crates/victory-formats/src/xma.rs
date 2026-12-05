@@ -695,6 +695,20 @@ impl Channel {
     }
 }
 
+/// What a frame's decoding takes from the frames before it ([`Decoder::carry`]):
+/// each channel's last block length and its output with the overlap for the
+/// next frame. The rest is read anew in every frame (scale factors start over
+/// at a frame's first subframe).
+///
+/// The console keeps this between contexts in the overlap buffer, which
+/// titles copy from one context of a voice to the next; a context that
+/// starts cold gives a seam, heard as a click, at its first frame.
+#[derive(Clone)]
+pub struct Carry {
+    prev_block_len: [usize; 2],
+    out: [[f32; FRAME_SAMPLES + FRAME_SAMPLES / 2]; 2],
+}
+
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
@@ -783,6 +797,23 @@ impl Decoder {
 
     pub fn channels(&self) -> usize {
         self.channels
+    }
+
+    /// What the next frame's decoding takes from the frames before it.
+    pub fn carry(&self) -> Carry {
+        Carry {
+            prev_block_len: [self.ch[0].prev_block_len, self.ch[1].prev_block_len],
+            out: [self.ch[0].out, self.ch[1].out],
+        }
+    }
+
+    /// Goes on from where a decoder of the same stream stood when it gave
+    /// `carry`: the next frame decodes as it would have there.
+    pub fn restore(&mut self, carry: &Carry) {
+        for (c, ch) in self.ch.iter_mut().enumerate() {
+            ch.prev_block_len = carry.prev_block_len[c];
+            ch.out = carry.out[c];
+        }
     }
 
     /// Forgets the overlap with earlier frames (a new stream or a seek).
@@ -1805,6 +1836,52 @@ mod tests {
                 assert_eq!(pcm.len(), frames * per_frame + per_frame / 2);
             }
         }
+    }
+
+    /// A stream decoded in two pieces, the second by a new decoder: restored
+    /// from the first's carry, it gives the samples one decoder gives for the
+    /// whole stream; started cold, its first frame differs.
+    #[test]
+    fn a_restored_carry_continues_the_stream() {
+        let mut noise = Noise(0x6a09_e667_f3bc_c908);
+        let mut cold_differs = 0;
+        for round in 0..24 {
+            let (data, _) = noise_stream(&mut noise, 2 + round % 3, [0, 1, 2][round % 3]);
+            let mut frames = Vec::new();
+            let mut at = packet(&data, 0).map(|p| HEADER_BITS + p.first_frame_bit as usize);
+            while let Some(frame) = at.and_then(|bit| read_frame(&data, bit)) {
+                at = frame.next;
+                frames.push(frame);
+            }
+            if frames.len() < 3 {
+                continue;
+            }
+            for channels in [1, 2] {
+                let per_frame = FRAME_SAMPLES * channels;
+                let mut whole = Decoder::new(channels, 32_000);
+                let (mut pcm, mut carries) = (Vec::new(), Vec::new());
+                for frame in &frames {
+                    carries.push(whole.carry());
+                    let _ = whole.decode(&frame.data, frame.bits, &mut pcm);
+                }
+                for split in 1..frames.len() {
+                    let (mut restored, mut cold) = (
+                        Decoder::new(channels, 32_000),
+                        Decoder::new(channels, 32_000),
+                    );
+                    restored.restore(&carries[split]);
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    for frame in &frames[split..] {
+                        let _ = restored.decode(&frame.data, frame.bits, &mut a);
+                        let _ = cold.decode(&frame.data, frame.bits, &mut b);
+                    }
+                    assert_eq!(a, pcm[split * per_frame..], "round {round} split {split}");
+                    cold_differs +=
+                        usize::from(b[..per_frame] != pcm[split * per_frame..][..per_frame]);
+                }
+            }
+        }
+        assert!(cold_differs > 0, "the cold starts should show the seam");
     }
 
     /// Frames of noise, mono and stereo at each sample rate, with bit

@@ -17,8 +17,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -306,9 +307,14 @@ pub(crate) extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //    9: read block (0-4).
 // Titles read back only the write block, "writable" and the read block,
 // and take whatever lies between read and write.
-// shortcut: each enabled context decodes from a cold state and the overlap
-// buffer is ignored (titles copy it between consecutive contexts of one
-// voice); keep decoder state there if a title's seams turn out audible.
+// The overlap buffer (8) is ignored. The hardware keeps a voice's decoder
+// state there, and titles copy it from one context to the next: a voice is
+// decoded in contexts of a few frames, each starting where the title says,
+// often inside a frame it skips subframes of. A context that started cold
+// gave a seam at its first frame, about every 100 ms on a voice, heard as
+// crackling (radio, music). We keep the decoder state before each frame
+// decoded instead (`CARRIES`), by its input, bit and contents, and a context
+// that starts at such a frame goes on from it (`VICTORY_XMA_CARRY=0`: cold).
 
 use victory_formats::xma;
 
@@ -322,6 +328,87 @@ const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
+
+/// The decoder state before a frame ([`xma::Carry`]), by the input's
+/// address, the frame's bit in it and a hash of its bytes (an input buffer
+/// the title fills again with other audio does not match). Only the most
+/// recent are kept: a voice's next context starts soon after its last.
+type FrameKey = (u32, usize, u64);
+
+struct Carries {
+    by_frame:
+        HashMap<FrameKey, xma::Carry, std::hash::BuildHasherDefault<std::hash::DefaultHasher>>,
+    order: VecDeque<FrameKey>,
+}
+
+/// About 6 KB each.
+const CARRIES_KEPT: usize = 4096;
+
+static CARRIES: Mutex<Carries> = Mutex::new(Carries {
+    by_frame: HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+    order: VecDeque::new(),
+});
+
+/// How contexts' first frames began: from a kept state, at the start of
+/// their input (cold, as they should), or inside it without a kept state
+/// (cold, a seam). Logged every 10 s with the decoding passes' longest.
+static CONTEXT_STARTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const CARRIED: usize = 0;
+const STARTS: usize = 1;
+const COLD: usize = 2;
+static LONGEST_PASS_US: AtomicU64 = AtomicU64::new(0);
+
+fn report_starts() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = lock(&LAST);
+    let now = Instant::now();
+    if last.is_some_and(|t| now.duration_since(t).as_secs() < 10) {
+        return;
+    }
+    let first = last.is_none();
+    *last = Some(now);
+    drop(last);
+    let [carried, starts, cold] = CONTEXT_STARTS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed));
+    let longest_pass_us = LONGEST_PASS_US.swap(0, Ordering::Relaxed);
+    if !first && carried + starts + cold > 0 {
+        tracing::info!(
+            carried,
+            starts,
+            cold,
+            longest_pass_us,
+            kept = lock(&CARRIES).by_frame.len(),
+            "XMA contexts' first frames in 10 s"
+        );
+    }
+}
+
+fn carries_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_CARRY").is_none_or(|v| v != "0"))
+}
+
+fn frame_key(address: u32, frame: &xma::Frame) -> FrameKey {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::hash::DefaultHasher::new();
+    frame.data.hash(&mut hash);
+    frame.bits.hash(&mut hash);
+    (address, frame.start, hash.finish())
+}
+
+impl Carries {
+    fn keep(&mut self, key: FrameKey, carry: xma::Carry) {
+        if self.by_frame.insert(key, carry).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > CARRIES_KEPT {
+                if let Some(old) = self.order.pop_front() {
+                    self.by_frame.remove(&old);
+                }
+            }
+        }
+    }
+}
 
 struct Voice {
     decoder: Option<xma::Decoder>,
@@ -348,6 +435,8 @@ struct Trace {
     peak: i16,
     /// Milliseconds after enabling when the input ran out.
     ended_ms: Option<u128>,
+    /// Whether the first frame went on from a kept decoder state.
+    carried: bool,
 }
 
 struct Xma {
@@ -437,6 +526,7 @@ impl Xma {
                 bad_frames: 0,
                 peak: 0,
                 ended_ms: None,
+                carried: false,
             },
         });
         drop(slot);
@@ -462,6 +552,7 @@ impl Xma {
             bad_frames = t.bad_frames,
             peak = t.peak,
             input_ended_ms = ?t.ended_ms,
+            carried = t.carried,
             read_bit = context.field(2, 0, 26),
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
@@ -506,6 +597,8 @@ impl Xma {
             }
         }
         let took = start.elapsed();
+        LONGEST_PASS_US.fetch_max(took.as_micros() as u64, Ordering::Relaxed);
+        report_starts();
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
@@ -581,6 +674,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
+    let from_start = at < 32;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
@@ -589,10 +683,32 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let fresh = voice.decoder.is_none();
     let decoder = voice.decoder.get_or_insert_with(|| {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
+    if carries_on() {
+        // A context's first frame goes on from the state a decoder of this
+        // stream had before it, if one decoded it; any later frame leaves
+        // the state before it for the contexts that start there.
+        let key = frame_key(address & !0x7ff, &frame);
+        let mut carries = lock(&CARRIES);
+        if fresh {
+            let counter = if let Some(carry) = carries.by_frame.get(&key) {
+                decoder.restore(carry);
+                voice.trace.carried = true;
+                CARRIED
+            } else if from_start {
+                STARTS
+            } else {
+                COLD
+            };
+            CONTEXT_STARTS[counter].fetch_add(1, Ordering::Relaxed);
+        } else {
+            carries.keep(key, decoder.carry());
+        }
+    }
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
@@ -1307,6 +1423,7 @@ mod tests {
                 bad_frames: 0,
                 peak: 0,
                 ended_ms: None,
+                carried: false,
             },
         };
         let mut step = |expect_next: u32| {
